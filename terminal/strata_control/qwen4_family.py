@@ -596,7 +596,7 @@ GGUF_QUANTS = {
     # BF16 GGUF in the same repository, and that repository is NOT Unsloth's (repo/revision per quant).
     # top1/kl are ESTIMATES (the authors publish AIME/GPQA/LiveCodeBench plots, not a per-tensor KL).
     "GSQ-RCO-IQ3_XXS": {"title": "GSQ-RCO IQ3_XXS (ISTA-DASLab)", "hint": "non-uniform GSQ+RCO quantization; needs the BF16 n-gram table", "top1": 0.9660, "kl": 0.0300, "vram_min_gib": 18.0, "extra_gb": 44.0, "trunk_view": 15_540_000_000, "pack": 800_000_000,
-                         "ple": "BF16", "no_mtp": True, "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "",
+                         "ple": "BF16", "mtp_from_quant": True, "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "",
                          "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
                          "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15537914144, "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d")},
 }
@@ -640,6 +640,8 @@ GGUF_MTP_PACKED = "mtp-q8_0.gguf"
 MTP_SPEC_CONFIG_KEY = "qwen4_mtp_spec"                       # the run config's K of `--spec K` (an int; setup and the launcher write it from the card, serve uses it, default 3)
 GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
 GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
+#: The tool for a build whose head sits inside the model file (blk.40.*): it reads shard 1 and packs the runtime itself.
+GGUF_MTP_QUANT_TOOL = "tools/qwen4_mtp_rt.py"
 GGUF_PACK_NAME = "pack-UD-Q4_K_XL"                           # the iq_pack output folder of the default build (data/packs/<tag>), the engine's --pack; gguf_pack_name(build) for the others
 GGUF_PROFILE_FILE = "expert-profile-40x256.bin"              # a uniform 40-layer x 256-expert STRP profile (write_uniform_profile): tools/make_profile.py is hard-wired to 48 layers
 #: the engine's start flags that Q4-GGUF ran the real model with (strata --serve --pack P --native T --native-dense-gguf T --ple-gguf SHARD2 --expert-profile F --expert-cache auto --prefill 4096
@@ -878,8 +880,14 @@ def gguf_revision(build=None) -> str:
     return row["revision"] if row.get("repo") else GGUF_REVISION
 
 
+def gguf_mtp_from_quant(build=None) -> bool:
+    """Does the drafter come out of the quant itself?  ISTA-DASLab publishes no sidecar: the 30-tensor MTP head
+    (blk.40.*) sits inside the model file, so the install builds the runtime straight from that file."""
+    return bool((GGUF_QUANTS.get(_quant(build)) or {}).get("mtp_from_quant"))
+
+
 def gguf_has_mtp(build=None) -> bool:
-    """Is an MTP sidecar published beside this quant?  ISTA-DASLab's build has none."""
+    """Is there a drafter for this quant at all — a published sidecar or the head inside the file?"""
     return not (GGUF_QUANTS.get(_quant(build)) or {}).get("no_mtp")
 
 

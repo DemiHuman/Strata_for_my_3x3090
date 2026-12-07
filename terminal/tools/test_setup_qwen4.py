@@ -760,6 +760,23 @@ class GgufBuild(unittest.TestCase):
             self.assertNotEqual(qwen4_family.gguf_files(quant)["shard1"][0], qwen4_family.gguf_files("UD-Q4_K_XL")["shard1"][0])
             self.assertEqual(setup.qwen4_gguf_urls("shard1", quant)[-1], f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION}/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf")
 
+    def test_the_ista_build_takes_its_drafter_from_the_model_file(self):
+        self.assertTrue(qwen4_family.gguf_mtp_from_quant("GSQ-RCO-IQ3_XXS"))
+        self.assertTrue(qwen4_family.gguf_has_mtp("GSQ-RCO-IQ3_XXS"))
+        self.assertTrue(qwen4_family.mtp_ready("GSQ-RCO-IQ3_XXS"))
+        self.assertFalse(qwen4_family.gguf_mtp_from_quant("UD-Q4_K_XL"))     # Unsloth publishes a sidecar instead
+        self.assertTrue(qwen4_family.gguf_has_mtp("UD-Q4_K_XL"))
+
+    def test_the_automatic_kv_step_down_never_chooses_q4_0(self):
+        # a tight card: the step-down lands on int8, and q4_0 is not a candidate of its own accord
+        used, stepped = qwen4_fit.kv_step_down("UD-Q8_K_XL", 32768, 24.0, 64.0)
+        self.assertNotEqual(used, "q4_0")
+        self.assertIn(used, ("fp16", "int8"))
+        # a person who names q4_0 still gets it
+        used2, stepped2 = qwen4_fit.kv_step_down("UD-Q8_K_XL", 32768, 24.0, 64.0, kv="q4_0", chosen=True)
+        self.assertEqual(used2, "q4_0")
+        self.assertFalse(stepped2)
+
     def test_the_quant_table_has_every_pin_filled(self):
         self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ3_XXS"))
         self.assertEqual(set(qwen4_family.GGUF_QUANTS), set(qwen4_family.GGUF_BUILDS))
@@ -836,7 +853,7 @@ class GgufBuild(unittest.TestCase):
                 row = s.qwen4_fit_row(b, 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
                 self.assertFalse(row["recommended"], b)
                 self.assertTrue(row["loop_available"], b)
-                self.assertEqual(row["mtp_available"], b.startswith("UD-"), b)      # ISTA-DASLab publishes no MTP sidecar                           # Loop (2 steps) and the draft layer offered on CUDA, as for UD-Q4_K_XL
+                self.assertTrue(row["mtp_available"], b)      # the UD builds ship a sidecar, ISTA-DASLab's head sits in the model file                           # Loop (2 steps) and the draft layer offered on CUDA, as for UD-Q4_K_XL
                 self.assertEqual(row["kv_default"], "int8", b)
                 self.assertEqual(row["contexts"][-2:], [524288, 1048576], b)                                 # 512K and 1M in the app's table
                 self.assertEqual(row["contexts"], qwen4_fit.CONTEXTS)
