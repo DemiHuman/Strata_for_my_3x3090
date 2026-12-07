@@ -11945,13 +11945,31 @@ def qwen4_mtp_repos(probe: bool = True) -> list:
     return [ms, hf] if pick["choice"] == "modelscope" else [hf, ms]
 
 
-def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
+def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
     """The drafter of the UD-Q4_K_XL build, built at install the BF16 way (#7779): tools/mtp_fetch.py fetches only the `mtp.*` tensors of the PINNED Qwen revision by range requests (resumable, public Hugging Face),
     tools/mtp_pack.py packs them with q8_0 experts, tools/mtp_rt.py makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused.  Any step that fails or whose tool this Strata does not have
     gives one warning and None: MTP is off for this build, the install goes on (MTP is optional and never stops it)."""
     rt = folder / qwen4_family.GGUF_MTP_RT
     prepared_again(rt, "mtp_rt")
     if (rt / "dense.bin").is_file():
+        return rt
+    if qwen4_family.gguf_mtp_from_quant(build):
+        # the drafter's head is inside the model file (blk.40.*): no download, pack it from there
+        make = ROOT / qwen4_family.GGUF_MTP_QUANT_TOOL
+        shard = folder / qwen4_family.gguf_files(build)["shard1"][0]
+        if not make.is_file() or not shard.is_file():
+            warn("the draft layer's head is in the model file but the tool or the file is missing: MTP is off for this build")
+            return None
+        try:
+            say("  making the draft layer's runtime from the model file ...")
+            run([sys.executable, str(make), "--gguf", str(shard), "--out", str(rt), "--experts", "q8_0"])
+        except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:
+            warn(f"the draft layer could not be prepared from the model file ({e}): MTP is off for this build")
+            return None
+        if not (rt / "dense.bin").is_file():
+            warn("the draft layer's runtime was not written: MTP is off for this build")
+            return None
+        prepared_files.stamp(rt, "mtp_rt")
         return rt
     fetch, pack, make = (ROOT / t for t in qwen4_family.GGUF_MTP_CHAIN)
     missing = [t for t, p in zip(qwen4_family.GGUF_MTP_CHAIN, (fetch, pack, make)) if not p.is_file()]
@@ -12140,7 +12158,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             defer_mtp = False                                                       # the runtime is already here: nothing to fetch, it is used
         if defer_mtp:
             qwen4_drafter_deferred_line((qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9)
-        mtp_rt = qwen4_gguf_mtp_rt(rt_home) if mtp_mode != "off" and not defer_mtp else None
+        mtp_rt = qwen4_gguf_mtp_rt(rt_home, model) if mtp_mode != "off" and not defer_mtp else None
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
     if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
         say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")

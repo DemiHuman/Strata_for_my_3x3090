@@ -338,6 +338,9 @@ KV_STEP_ORDER = ("int8", "k8v4", "q4_0")
 #: The Unsloth GGUF builds step down int8 -> q4_0 and skip k8v4 (Q4-KV, 3060, 128K, --kv-resident 16384: k8v4 decodes at 25.8 tok/s with the streamed KV against 58-64 for int8 / fp16 / fp8 / q4_0).
 #: k8v4 stays pickable on them; the .strata builds on strata-q4-lite keep KV_STEP_ORDER (Compact k8v4 at 128K is normal: 55 tok/s on a 3060, 104 on a 3090).
 KV_STEP_ORDER_GGUF = ("int8", "q4_0")
+#: The formats the automatic step-down may reach.  q4_0 is a 4-bit cache and costs quality (owner, 2026-12-07: people
+#: complained about UD-Q8_K_XL answers after an automatic step-down): it stays reachable when the person names it, never by itself.
+KV_STEP_ORDER_GGUF_AUTO = ("int8",)
 
 
 def kv_step_order(build: str | None) -> tuple[str, ...]:
@@ -364,6 +367,10 @@ def kv_step_down(build: str, ctx: int | None, vram_gib: float | None, ram_gib: f
     if chosen or wanted not in order:
         return wanted, False
     allowed = set(qwen4_family.kv_choices(build) if ready is None else ready)
+    if not chosen:                                                        # a person who names q4_0 still gets it; the automatic path stops at int8
+        order = tuple(w for w in order if w in KV_STEP_ORDER_GGUF_AUTO) or order
+        if wanted not in order:
+            return wanted, False
     for word in order[order.index(wanted):]:
         if word in allowed and kv_fits(build, ctx, vram_gib, ram_gib, word, unified=unified, ple=ple, mtp=mtp, loop=loop, vision=vision):
             return word, word != wanted
