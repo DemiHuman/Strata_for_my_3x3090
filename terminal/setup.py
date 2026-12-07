@@ -11725,9 +11725,12 @@ def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
         listed = (src.get("files") or {}).get(name)
         if listed:
             out += [listed] if isinstance(listed, str) else list(listed)
-    if model_source() == "modelscope":                 # --source modelscope: ModelScope's copy first (its files are the same bytes: size and SHA-256 are the pinned ones, checked after the download), Hugging Face after it
+    if model_source() == "modelscope" and qwen4_family.gguf_repo(build) == qwen4_family.GGUF_REPO:
+        # --source modelscope mirrors Unsloth's Qwen4 files only; another repo (ISTA-DASLab) is Hugging Face only
         out.append(ms_url(qwen4_family.GGUF_REPO, remote))
-    out.append(f"{hf_endpoint()}/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION or 'main'}/{remote}")      # (HF_ENDPOINT: a mirror chosen on purpose)
+    repo = qwen4_family.gguf_repo(build) if role in ("shard1", "shard2") else qwen4_family.GGUF_REPO
+    revision = (qwen4_family.gguf_revision(build) if role in ("shard1", "shard2") else qwen4_family.GGUF_REVISION) or "main"
+    out.append(f"{hf_endpoint()}/{repo}/resolve/{revision}/{remote}")      # (HF_ENDPOINT: a mirror chosen on purpose)
     return out
 
 
@@ -11741,6 +11744,10 @@ def qwen4_pick_source(hf_url: str, ms_url_: str, size: int | None) -> dict:
     download that crawls or breaks switches to."""
     if _SOURCE_PICK:
         return _SOURCE_PICK
+    if not ms_url_:
+        _SOURCE_PICK.update(choice="huggingface", hf=None, ms=None,
+                            why="this build is not on ModelScope, so Hugging Face serves it")
+        return _SOURCE_PICK
     say("  Download source: measuring Hugging Face and ModelScope for a few seconds ...")
     hf_rate = download_source.measure(hf_url, size, _urlopen)
     ms_rate = download_source.measure(ms_url_, size, _urlopen)
@@ -11752,8 +11759,12 @@ def qwen4_pick_source(hf_url: str, ms_url_: str, size: int | None) -> dict:
 
 
 def qwen4_ms_url(role: str, build: str | None = None) -> str:
+    """The ModelScope address of one file: empty for a build whose repository ModelScope does not mirror (ISTA-DASLab's)."""
     name = qwen4_family.gguf_files(build)[role][0]
-    return ms_url(qwen4_family.GGUF_REPO, qwen4_family.gguf_remote(build).get(role, name))
+    repo = qwen4_family.gguf_repo(build) if role in ("shard1", "shard2") else qwen4_family.GGUF_REPO
+    if repo != qwen4_family.GGUF_REPO:
+        return ""
+    return ms_url(repo, qwen4_family.gguf_remote(build).get(role, name))
 
 
 def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) -> tuple[list, tuple, float | None]:
