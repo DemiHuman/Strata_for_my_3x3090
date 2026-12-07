@@ -17,7 +17,6 @@ strata generate: layer 1's experts are ?/IQ2_XXS (ggml types 29/16), which this 
 git clone https://github.com/DemiHuman/Strata_for_my_3x3090.git
 cd Strata_for_my_3x3090
 
-# только движок формы q4_lite (то, что нужно Qwen4)
 cmake -G Ninja -S engine -B build-q4lite \
   -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
   -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_GEOMETRY=q4_lite
@@ -26,63 +25,50 @@ cmake --build build-q4lite --target strata -j "$(nproc)"
 ./build-q4lite/strata --geometry       # должно напечатать q4_lite
 ```
 
-`CMAKE_CUDA_ARCHITECTURES` — под свои карты: 86 (RTX 3090), 89 (4090), 120 (5090), у AMD — `STRATA_ENABLE_HIP`
-и `tools/packaging/build_hip_linux.sh`, у Apple — сборка не нужна, там другой движок.
+`CMAKE_CUDA_ARCHITECTURES` — под свои карты: 86 (RTX 3090), 89 (4090), 120 (5090). У AMD — `STRATA_ENABLE_HIP`
+и `tools/packaging/build_hip_linux.sh`.
 
-## 2. Поставить
+## 2. Зарегистрировать в Stratе
+
+Ничего не подменяйте руками: у Stratы есть штатная команда для собранного на этой машине движка.
 
 ```bash
-python3 tools/install_local_engine.py --binary build-q4lite/strata --shape q4_lite
+strata components add-build build-q4lite
 ```
 
-Скрипт:
+Она добавляет сборку как **локальный неподписанный движок**: он виден в списке, выбирается только явно
+(сама за штатный пакет не выдаётся), а подписи фида обновлений при этом продолжают проверяться. Если сборка
+не запускается на этой машине (например, собрана под другую арку), команда откажет и ничего не запишет.
 
-- находит установленный пакет формы `q4_lite`, кладёт бинарник на место `<entrypoint>` (старый сохраняет как
-  `<entrypoint>.orig`);
-- пересчитывает `sha256` и размер в `engine-component.json`, иначе Strata откажется запускать пакет;
-- проверяет `--geometry` и предупреждает, если форма не совпала.
+Проверить, что компонент появился:
+
+```bash
+strata components engines
+```
 
 ## 3. Запустить
 
-Пакет собран не проектом и не подписан. Нужно сказать это явно:
-
 ```bash
-STRATA_ALLOW_LOCAL_ENGINE=1 strata launch --preset <пресет>
+strata launch --preset <пресет>
 ```
 
-Переменная действует **только на подпись компонента движка**, и только на этот запуск; подписи фида
-обновлений проверяются всегда. В лог пишется одна строка:
+Если в конфиге движок указан явно, Stratа возьмёт локальную сборку; иначе выберите её в списке движков
+(`strata components use`).
 
-```
-strata: local engine build: the signature of <shape> is not checked this run (STRATA_ALLOW_LOCAL_ENGINE is set)
-```
-
-Без переменной Strata откажется:
-
-```
-The engine package failed its integrity check: the signature does not match the signed content
-```
-
-## 4. Проверить
-
-```bash
-curl -s http://127.0.0.1:8080/v1/models | head -c 200
-```
-
-Установка GSQ-RCO из файлов, которые уже лежат на диске:
+## 4. Установить GSQ-RCO
 
 ```bash
 strata install --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS \
   --gguf-dir /путь/к/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS --mtp off --vision yes --yes --no-start
 ```
 
-Установщик соберёт trunk-view, пак и — если `--mtp on` — соберёт драфтер прямо из головы `blk.40`
-внутри файла модели (сайдкара в репозитории ISTA-DASLab нет).
+Установщик соберёт trunk-view, пак и — при `--mtp on` — соберёт драфтер прямо из головы `blk.40` внутри
+файла модели (сайдкара в репозитории ISTA-DASLab нет).
 
 ## Что важно помнить
 
-- **Обновление Stratы затрёт локальный движок**: `strata update` поставит свой пакет. После обновления
-  повторите шаги 2–3.
-- **Размер и скорость**: сборка только под свою арку, поэтому `--geometry` и ядра есть лишь для неё.
-- **Подпись**: `STRATA_ALLOW_LOCAL_ENGINE=1` — осознанный выбор, не тихий обход. Не выставляйте её в
-  постоянных переменных окружения на машине, которой пользуется кто-то ещё.
+- **Обновление Stratы** поставит свой пакет движка; локальная сборка останется в списке, но проверьте,
+  что запуск всё ещё использует её.
+- **Размер и скорость**: сборка только под свою арку, поэтому ядра есть лишь для неё.
+- **Подпись**: локальная сборка не подписана проектом — это её свойство, а не обход проверки: Stratа
+  показывает её как локальную и не выбирает без явного указания.
