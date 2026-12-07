@@ -24,11 +24,15 @@ import base64
 import hashlib
 import json
 import os
+import sys
 import secrets
 from pathlib import Path
 
 ALG = "ed25519"
 ENV_EXTRA_KEYS = "STRATA_UPDATE_TRUSTED_KEYS"
+#: A locally built engine component (the GSQ-RCO build needs kernels the shipped package lacks) carries no signature:
+#: this variable is the person saying "I built it myself, do not check that one" — for this run, said out loud.
+ENV_LOCAL_ENGINE = "STRATA_ALLOW_LOCAL_ENGINE"
 BUILTIN_KEYS = Path(__file__).with_name("update_keys.json")
 
 
@@ -245,12 +249,34 @@ def verify_bytes(trusted: dict[str, bytes], payload: bytes, signature: dict) -> 
     return key_id
 
 
+_LOCAL_ENGINE_SAID: set = set()
+
+
+def local_engine_allowed() -> bool:
+    """True when the person asked for a locally built engine (STRATA_ALLOW_LOCAL_ENGINE=1).  Only the engine-component
+    signature check reads this; update feed signatures are always checked."""
+    return str(os.environ.get(ENV_LOCAL_ENGINE) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _say_local_engine(component) -> None:
+    """One line per component, on stderr, the first time its signature is skipped."""
+    name = getattr(component, "name", None) or getattr(component, "component", None) or "engine"
+    if name in _LOCAL_ENGINE_SAID:
+        return
+    _LOCAL_ENGINE_SAID.add(name)
+    sys.stderr.write(f"strata: local engine build: the signature of {name} is not checked this run "
+                     f"({ENV_LOCAL_ENGINE} is set)\n")
+
+
 def install_component_verifier(trusted: dict[str, bytes]) -> None:
     """Hook the engine component's signature check (engine_component.register_signature_verifier) to `trusted`.
     A manifest then counts as verified only if one of these keys signed its canonical payload."""
     from strata_control import engine_component
 
     def verifier(payload: bytes, signature: dict, component) -> None:
+        if local_engine_allowed():
+            _say_local_engine(component)          # said out loud, never silent
+            return
         try:
             verify_bytes(trusted, payload, signature)
         except SignatureError as exc:
