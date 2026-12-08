@@ -782,8 +782,8 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(set(qwen4_family.GGUF_QUANTS), set(qwen4_family.GGUF_BUILDS))
         self.assertEqual(qwen4_family.GGUF_BUILD, qwen4_family.GGUF_BUILDS[0])                      # the default pick keeps the old name
         self.assertEqual(qwen4_family.GGUF_FILES["shard1"], qwen4_family.GGUF_QUANTS["UD-Q4_K_XL"]["shard1"])
-        self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"))
-        self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ3_XXS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"))
+        self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"))
+        self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ3_XXS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"))
         for b, q in qwen4_family.GGUF_QUANTS.items():
             name, size, sha = q["shard1"]
             self.assertTrue(size and re.fullmatch(r"[0-9a-f]{64}", sha), b)
