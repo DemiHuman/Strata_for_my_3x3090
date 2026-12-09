@@ -777,6 +777,23 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(used2, "q4_0")
         self.assertFalse(stepped2)
 
+    def test_the_ista_build_takes_its_drafter_from_the_model_file(self):
+        self.assertTrue(qwen4_family.gguf_mtp_from_quant("GSQ-RCO-IQ3_XXS"))
+        self.assertTrue(qwen4_family.gguf_has_mtp("GSQ-RCO-IQ3_XXS"))
+        self.assertTrue(qwen4_family.mtp_ready("GSQ-RCO-IQ3_XXS"))
+        self.assertFalse(qwen4_family.gguf_mtp_from_quant("UD-Q4_K_XL"))     # Unsloth publishes a sidecar instead
+        self.assertTrue(qwen4_family.gguf_has_mtp("UD-Q4_K_XL"))
+
+    def test_the_automatic_kv_step_down_never_chooses_q4_0(self):
+        # a tight card: the step-down lands on int8, and q4_0 is not a candidate of its own accord
+        used, stepped = qwen4_fit.kv_step_down("UD-Q8_K_XL", 32768, 24.0, 64.0)
+        self.assertNotEqual(used, "q4_0")
+        self.assertIn(used, ("fp16", "int8"))
+        # a person who names q4_0 still gets it
+        used2, stepped2 = qwen4_fit.kv_step_down("UD-Q8_K_XL", 32768, 24.0, 64.0, kv="q4_0", chosen=True)
+        self.assertEqual(used2, "q4_0")
+        self.assertFalse(stepped2)
+
     def test_the_quant_table_has_every_pin_filled(self):
         self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ3_XXS"))
         self.assertEqual(set(qwen4_family.GGUF_QUANTS), set(qwen4_family.GGUF_BUILDS))
@@ -788,6 +805,7 @@ class GgufBuild(unittest.TestCase):
             name, size, sha = q["shard1"]
             self.assertTrue(size and re.fullmatch(r"[0-9a-f]{64}", sha), b)
             if b.startswith("UD-"):
+                if b.startswith("UD-"):
                 self.assertEqual(qwen4_family.gguf_title(b), f"{b} (Unsloth GGUF)")
             self.assertEqual(qwen4_family.gguf_pack_name(b), f"pack-{b}")
             self.assertEqual(qwen4_family.build_of_gguf_file(name), b)

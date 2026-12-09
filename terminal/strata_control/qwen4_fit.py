@@ -341,6 +341,9 @@ KV_STEP_ORDER_GGUF = ("int8", "q4_0")
 #: The formats the automatic step-down may reach.  q4_0 is a 4-bit cache and costs quality (owner, 2026-12-07: people
 #: complained about UD-Q8_K_XL answers after an automatic step-down): it stays reachable when the person names it, never by itself.
 KV_STEP_ORDER_GGUF_AUTO = ("int8",)
+#: The formats the automatic step-down may reach.  q4_0 is a 4-bit cache and costs quality (owner, 2026-12-07: people
+#: complained about UD-Q8_K_XL answers after an automatic step-down): it stays reachable when the person names it, never by itself.
+KV_STEP_ORDER_GGUF_AUTO = ("int8",)
 
 
 def kv_step_order(build: str | None) -> tuple[str, ...]:
@@ -367,6 +370,10 @@ def kv_step_down(build: str, ctx: int | None, vram_gib: float | None, ram_gib: f
     if chosen or wanted not in order:
         return wanted, False
     allowed = set(qwen4_family.kv_choices(build) if ready is None else ready)
+    if not chosen:                                                        # a person who names q4_0 still gets it; the automatic path stops at int8
+        order = tuple(w for w in order if w in KV_STEP_ORDER_GGUF_AUTO) or order
+        if wanted not in order:
+            return wanted, False
     if not chosen:                                                        # a person who names q4_0 still gets it; the automatic path stops at int8
         order = tuple(w for w in order if w in KV_STEP_ORDER_GGUF_AUTO) or order
         if wanted not in order:

@@ -646,6 +646,8 @@ GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
 GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
 #: The tool for a build whose head sits inside the model file (blk.40.*): it reads shard 1 and packs the runtime itself.
 GGUF_MTP_QUANT_TOOL = "tools/qwen4_mtp_rt.py"
+#: The tool for a build whose head sits inside the model file (blk.40.*): it reads shard 1 and packs the runtime itself.
+GGUF_MTP_QUANT_TOOL = "tools/qwen4_mtp_rt.py"
 GGUF_PACK_NAME = "pack-UD-Q4_K_XL"                           # the iq_pack output folder of the default build (data/packs/<tag>), the engine's --pack; gguf_pack_name(build) for the others
 GGUF_PROFILE_FILE = "expert-profile-40x256.bin"              # a uniform 40-layer x 256-expert STRP profile (write_uniform_profile): tools/make_profile.py is hard-wired to 48 layers
 #: the engine's start flags that Q4-GGUF ran the real model with (strata --serve --pack P --native T --native-dense-gguf T --ple-gguf SHARD2 --expert-profile F --expert-cache auto --prefill 4096

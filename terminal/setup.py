@@ -11748,6 +11748,10 @@ def qwen4_pick_source(hf_url: str, ms_url_: str, size: int | None) -> dict:
         _SOURCE_PICK.update(choice="huggingface", hf=None, ms=None,
                             why="this build is not on ModelScope, so Hugging Face serves it")
         return _SOURCE_PICK
+    if not ms_url_:
+        _SOURCE_PICK.update(choice="huggingface", hf=None, ms=None,
+                            why="this build is not on ModelScope, so Hugging Face serves it")
+        return _SOURCE_PICK
     say("  Download source: measuring Hugging Face and ModelScope for a few seconds ...")
     hf_rate = download_source.measure(hf_url, size, _urlopen)
     ms_rate = download_source.measure(ms_url_, size, _urlopen)
@@ -11952,6 +11956,24 @@ def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
     rt = folder / qwen4_family.GGUF_MTP_RT
     prepared_again(rt, "mtp_rt")
     if (rt / "dense.bin").is_file():
+        return rt
+    if qwen4_family.gguf_mtp_from_quant(build):
+        # the drafter's head is inside the model file (blk.40.*): no download, pack it from there
+        make = ROOT / qwen4_family.GGUF_MTP_TOOL
+        shard = folder / qwen4_family.gguf_files(build)["shard1"][0]
+        if not make.is_file() or not shard.is_file():
+            warn("the draft layer's head is in the model file but the tool or the file is missing: MTP is off for this build")
+            return None
+        try:
+            say("  making the draft layer's runtime from the model file ...")
+            run([sys.executable, str(make), "--gguf", str(shard), "--out", str(rt), "--experts", "q8_0"])
+        except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:
+            warn(f"the draft layer could not be prepared from the model file ({e}): MTP is off for this build")
+            return None
+        if not (rt / "dense.bin").is_file():
+            warn("the draft layer's runtime was not written: MTP is off for this build")
+            return None
+        prepared_files.stamp(rt, "mtp_rt")
         return rt
     if qwen4_family.gguf_mtp_from_quant(build):
         # the drafter's head is inside the model file (blk.40.*): no download, pack it from there
