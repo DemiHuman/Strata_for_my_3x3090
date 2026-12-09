@@ -12,6 +12,22 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+namespace {
+struct VTimer {
+    const char* n; std::chrono::steady_clock::time_point t0;
+    explicit VTimer(const char* name) : n(name), t0(std::chrono::steady_clock::now()) {}
+    ~VTimer() {
+        static const bool on = std::getenv("STRATA_VERIFY_TRACE") != nullptr;
+        if (!on) return;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "VERIFYTRACE %s %.3f\n", n, ms);
+    }
+};
+}
+
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -4334,6 +4350,7 @@ bool Verifier::chain_overlap() const {
 }
 
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+    VTimer _vt("verify.prelaunch");
     const OnDevice on_device(device_);
     prelaunched_ = 0;
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
@@ -4401,6 +4418,7 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    VTimer _vt("verify.run");
     const bool measure = spec_measure_;
     // Clear this borrow and propagated stage borrows on every exit.
     struct ProposalBorrow {
@@ -5247,6 +5265,7 @@ namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
 
 bool Verifier::commit(int n_keep, std::string& err) {
+    VTimer _vt("verify.commit");
 #if defined(STRATA_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
 #endif
@@ -5725,6 +5744,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
 
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  std::string& err) {
+    VTimer _vt("verify.batch_launch");
     const OnDevice on_device(device_);
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
