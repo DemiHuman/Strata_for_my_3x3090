@@ -4147,7 +4147,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
 #ifdef STRATA_WITH_LOOP
     if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
-        float* hout = cyc_out_[(size_t) cyc_visit_];
+        // (a batch window's rows go to its group's own rows of the buffer, as the hand-in reads them: hrow0*HB)
+        float* hout = cyc_out_[(size_t) cyc_visit_] + (size_t) hrow0 * HB;
         copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
         copy_from_mapped(hout + (size_t) T * HC * N, bo_, (int64_t) T * N, cs);
         copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
