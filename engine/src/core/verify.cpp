@@ -6158,6 +6158,12 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         err = "verify: batch windows do not run on a cyclic layer split";
         return false;
     }
+    if (strata::kernels::loop_adapter().loaded() && !bypass_loaded_) {
+        // наш патч (loop-batch, шаг 1): батч-путь ещё не умеет Loop — падаем сразу,
+        // а не висим на окне, которое никогда не завершится
+        err = "verify: batch windows with the loop adapter are not implemented yet";
+        return false;
+    }
 #endif
     for (SessionState* x : slots) {
         if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
