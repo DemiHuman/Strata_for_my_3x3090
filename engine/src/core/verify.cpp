@@ -1133,8 +1133,12 @@ namespace {
 int64_t loop_extra_qsa_rows(const ModelGeometry& g) {
     return strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
 }
+int64_t loop_extra_gdn_rows(const ModelGeometry& g) {
+    return strata::kernels::loop_extra_gdn_slots(0, g.n_layers, g.qsa_interval);
+}
 #else
 int64_t loop_extra_qsa_rows(const ModelGeometry&) { return 0; }
+int64_t loop_extra_gdn_rows(const ModelGeometry&) { return 0; }
 #endif
 }  // namespace
 
@@ -6354,7 +6358,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
-    const int64_t CB = 2 + MT, nQ = g.n_qsa_layers();
+    const int64_t CB = 2 + MT, nQ = g.n_qsa_layers() + loop_extra_qsa_rows(g);
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
@@ -6503,7 +6507,10 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
     const ModelGeometry& g = *g_;
     const uint64_t R = (uint64_t) rows, C = (uint64_t) g.ssm_conv_channels, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) std::max<int64_t>(g.n_gdn_layers(), 1), nQ = (uint64_t) std::max<int64_t>(g.n_qsa_layers(), 1);
+    // LOOP + BATCH: the saved rows are indexed by the STEP's state ordinal, so they reach into the adapter's
+    // extra slots exactly as the window's scratch does
+    const uint64_t nG = (uint64_t) std::max<int64_t>(g.n_gdn_layers() + loop_extra_gdn_rows(g), 1),
+                   nQ = (uint64_t) std::max<int64_t>(g.n_qsa_layers() + loop_extra_qsa_rows(g), 1);
     const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
     const uint64_t CB = 2 + (uint64_t) max_t_, nS = (uint64_t) slots_.size();
     const uint64_t floats[6] = {nG * R * C, nG * R * C, nG * R * HV, nG * R * HV, nQ * R * ID, R * HS};
@@ -6540,7 +6547,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
-    const int64_t R = dc_rows_, CB = 2 + MT, nQ = g.n_qsa_layers();
+    const int64_t R = dc_rows_, CB = 2 + MT, nQ = g.n_qsa_layers() + loop_extra_qsa_rows(g);
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
@@ -6550,6 +6557,32 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
         qsa_index = gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
     };
+    // LOOP + BATCH: the window ran the loop plan's STEPS, so the saved rows and the commit belong to those steps -
+    // layer L on pass p has its own state slot, and the scratch holds the last pass's rows.  Without the adapter the
+    // step list is the linear walk, so both cases share one loop.
+    std::vector<int64_t> step_layer, step_gdn, step_qsa;
+    {
+        int64_t gi0 = 0, qi0 = 0;
+        layer_index(qi0, gi0);
+#ifdef STRATA_WITH_LOOP
+        const auto& la = strata::kernels::loop_adapter();
+        if (la.loaded() && !bypass_loaded_) {
+            for (const auto& stp : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, false)) {
+                step_layer.push_back(stp.layer);
+                step_gdn.push_back(stp.gdn_slot);
+                step_qsa.push_back(stp.qsa_slot);
+            }
+        } else
+#endif
+        {
+            for (int64_t l = lb_; l < le_; ++l) {
+                const bool qsa = is_qsa_layer(g, l);
+                step_layer.push_back(l);
+                step_gdn.push_back(qsa ? -1 : gi0++);
+                step_qsa.push_back(qsa ? qi0++ : -1);
+            }
+        }
+    }
     auto finish = [&](cudaGraphExec_t& ex, bool ok, const char* what) {
         cudaGraph_t graph = nullptr;
         const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
@@ -6569,21 +6602,18 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
             return false;
         }
         bool ok = true;
-        int64_t qsa_index = 0, gdn_index = 0;
-        layer_index(qsa_index, gdn_index);
         auto copy = [&](float* dst, const float* src, int64_t n) {
             ok = ok && cudaMemcpyAsync(dst, src, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
         };
-        for (int64_t l = lb_; l < le_; ++l) {
+        for (size_t k = 0; k < step_layer.size(); ++k) {
+            const int64_t l = step_layer[k], gdn_index = step_gdn[k], qsa_index = step_qsa[k];
             if (!is_qsa_layer(g, l)) {
                 copy(dc_qkv_ + (size_t) (gdn_index * R + hbase) * C, qkv_L_ + (size_t) gdn_index * MT * C, S * C);
                 copy(dc_h_ + (size_t) (gdn_index * R + hbase) * C, h_L_ + (size_t) gdn_index * MT * C, S * C);
                 copy(dc_gate_ + (size_t) (gdn_index * R + hbase) * HV, gate_L_ + (size_t) gdn_index * MT * HV, S * HV);
                 copy(dc_beta_ + (size_t) (gdn_index * R + hbase) * HV, beta_L_ + (size_t) gdn_index * MT * HV, S * HV);
-                ++gdn_index;
             } else {
                 copy(dc_idx_ + (size_t) (qsa_index * R + hbase) * ID, idx_raw_L_ + (size_t) qsa_index * MT * ID, S * ID);
-                ++qsa_index;
             }
         }
         if (ple) copy(dc_hist_ + (size_t) hbase * HS, hist_snap_, S * HS);
@@ -6603,9 +6633,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
             for (int t = 0; t < S; ++t)
                 if (t == 0 || rows[t] != rows[t - 1])
                     copy_i32_from_mapped(commitd_ + (size_t) rows[t] * CB, m_commitd_ + (size_t) rows[t] * CB, CB, cs_);
-            int64_t qsa_index = 0, gdn_index = 0;
-            layer_index(qsa_index, gdn_index);
-            for (int64_t l = lb_; l < le_ && ok; ++l) {
+            for (size_t k = 0; k < step_layer.size() && ok; ++k) {
+                const int64_t l = step_layer[k], gdn_index = step_gdn[k], qsa_index = step_qsa[k];
                 const LayerView v(*wt_, l);
                 if (!is_qsa_layer(g, l)) {
                     const WeightRef* wnm = need(v, "ssm_norm.weight", err);
@@ -6627,7 +6656,6 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                             (int) g.ssm_k_heads, (int) HV, t - first, keep, cs_,
                                             t - first > 1 ? t - first : 0);
                     }
-                    ++gdn_index;
                 } else {
                     const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wikn) { ok = false; break; }
@@ -6643,7 +6671,6 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                       rope_scaling(), cs_);
                     }
-                    ++qsa_index;
                 }
             }
             if (ok && ple)
