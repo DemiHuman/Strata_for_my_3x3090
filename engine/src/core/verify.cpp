@@ -1762,10 +1762,17 @@ std::vector<strata::kernels::LoopStep> Verifier::cyc_owner_steps() const {
 // with T = 2 the window rings 64 times where the linear count says 48, and the last 16 rings were never
 // served - the graph then sat on its flag until the 20 s timeout.  That was the "batch + Loop never finishes".
 const std::vector<int64_t>& Verifier::window_step_layers() const {
-    if (!step_layers_ready_) {
+    if (!step_layers_ready_ || step_layers_visit_ != cyc_visit_) {
         step_layers_ready_ = true;
+        step_layers_visit_ = cyc_visit_;
         step_layers_.clear();
 #ifdef STRATA_WITH_LOOP
+        // a cyclic split: this call runs one VISIT of the itinerary, and its steps are the whole plan of the window
+        if (cyclic() && !bypass_loaded_ && cyc_visit_ >= 0 && cyc_visit_ < (int) cyc_visits_.size() &&
+            !cyc_visits_[(size_t) cyc_visit_].steps.empty()) {
+            for (const auto& stp : cyc_visits_[(size_t) cyc_visit_].steps) step_layers_.push_back(stp.layer);
+            return step_layers_;
+        }
         if (g_ != nullptr && strata::kernels::loop_adapter().loaded() && !bypass_loaded_ && !cyclic()) {
             const auto plan = strata::kernels::build_loop_schedule(g_->n_layers, g_->qsa_interval, lb_, le_, false);
             step_layers_.reserve(plan.size());
@@ -2082,7 +2089,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // residual, pending write and inject (see set_stage)
     const int64_t HB = Verifier::handoff_floats(g);
 #ifdef STRATA_WITH_LOOP
-    const bool cyc = cyclic() && !bypass_loaded_ && !batch_rec_;
+    // LOOP + BATCH: a batch window runs a cyclic visit exactly as a one-token window does - the visit's steps,
+    // its hand-in/hand-out rows - because the whole window is at the same step for every row
+    const bool cyc = cyclic() && !bypass_loaded_;
     const strata::kernels::LoopVisit* cvis = cyc ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
     if (cyc ? !cvis->embed : lb_ > 0) {
         const float* hin = (cyc ? cyc_hand_in_ : hand_in_) + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
@@ -6208,10 +6217,14 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     }
 #ifdef STRATA_WITH_LOOP
     if (cyclic()) {
-        err = "verify: batch windows do not run on a cyclic layer split";
-        return false;
+        // LOOP + BATCH, cyclic split: this stage runs several VISITS of the itinerary, each visit one window; the
+        // rows of a visit go through the cyclic hand-off (one row per slot, so the window keeps its rows itself).
+        const int hrows = handoff_rows_ > 0 ? handoff_rows_ : (int) strata::kernels::kVerifyNarrowT;
+        std::fprintf(stderr, "strata verify: batch windows on the cyclic split: %zu visits over %lld slots, "
+                             "hand-off rows %d, %lld steps in all\n",
+                     cyc_visits_.size(), (long long) slots.size(), hrows, (long long) cyc_owner_steps().size());
     }
-    if (strata::kernels::loop_adapter().loaded() && !bypass_loaded_) {
+    if (strata::kernels::loop_adapter().loaded() && !bypass_loaded_ && !cyclic()) {
         // LOOP + BATCH (phase 1): a window runs build_loop_schedule's steps for every row at once - one pass per
         // step, all slots on the same pass - so the host has to serve `window_steps()` doorbells instead of one
         // per layer, and every slot's session has to carry the adapter's extra state slots (session_init does
@@ -6656,6 +6669,9 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
                                  std::string& err) {
     VTimer _vt("verify.batch_launch");
     const OnDevice on_device(device_);
+#ifdef STRATA_WITH_LOOP
+    if (cyclic()) { err = "verify: pipelined batch groups do not run a cyclic layer split (use --batch-groups 1)"; return false; }
+#endif
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
@@ -7103,6 +7119,33 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     const ModelGeometry& g = *g_;
+#ifdef STRATA_WITH_LOOP
+    // LOOP + BATCH, cyclic split: which hop of the itinerary this call runs (run() does the same for one token).
+    // The hops are a chain of (stage, visit) pairs - a stage may come back - so the caller enters at hop 0 and every
+    // hop hands the residual to the next hop's stage through the cyclic hand-off buffer, one window per hop.
+    const int cyc_hop = (cyclic() && !bypass_loaded_) ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
+    cyc_entered_ = false;
+    if (cyc_hop >= 0) {
+        if (cyc_hop >= (int) cyc_hops_->size() || (*cyc_hops_)[(size_t) cyc_hop].ver != this) {
+            err = "verify: the cyclic split's itinerary does not start on this stage";
+            return false;
+        }
+        cyc_visit_ = (*cyc_hops_)[(size_t) cyc_hop].visit;
+        cyc_select(cyc_visit_);
+        step_layers_ready_ = false;   // this visit's own steps
+        if (!batch_self_commits(rows, S)) {
+            err = "verify: a cyclic layer split needs one row per slot (a self-committing window)";
+            return false;
+        }
+        const int hrows = handoff_rows_ > 0 ? handoff_rows_ : (int) strata::kernels::kVerifyNarrowT;
+        if (S > hrows) {
+            err = "verify: the cyclic split's hand-off holds " + std::to_string(hrows) + " rows, the window " +
+                  std::to_string(S);
+            return false;
+        }
+    }
+    const strata::kernels::LoopVisit* cvis = cyc_hop >= 0 ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
+#endif
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
@@ -7152,6 +7195,14 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         cudaStreamSynchronize(copy_);
         if (prof_on_) collect_profile();
         ++windows;
+#ifdef STRATA_WITH_LOOP
+        if (cvis != nullptr && !cvis->head) {   // a cyclic visit before the head: the next hop, not the next stage
+            Verifier* nv = (*cyc_hops_)[(size_t) cyc_hop + 1].ver;
+            nv->cyc_hop_ = cyc_hop + 1;
+            nv->cyc_entered_ = true;
+            return nv->run_slot_rows(rows, S, tokens, pos, pool, user, out, err);
+        }
+#endif
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
         if (!sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
@@ -7217,6 +7268,14 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     cudaStreamSynchronize(copy_);
     if (prof_on_) collect_profile();
     ++windows;
+#ifdef STRATA_WITH_LOOP
+    if (cvis != nullptr && !cvis->head) {   // a cyclic visit before the head: the next hop, not the next stage
+        Verifier* nv = (*cyc_hops_)[(size_t) cyc_hop + 1].ver;
+        nv->cyc_hop_ = cyc_hop + 1;
+        nv->cyc_entered_ = true;
+        return nv->run_slot_rows(rows, S, tokens, pos, pool, user, out, err);
+    }
+#endif
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
@@ -7458,6 +7517,9 @@ bool Verifier::sample_rows(int S, std::string& err) {
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
+#ifdef STRATA_WITH_LOOP
+    if (cyclic()) { err = "verify: pipelined batch groups do not run a cyclic layer split (use --batch-groups 1)"; return false; }
+#endif
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;

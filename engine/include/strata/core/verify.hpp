@@ -561,6 +561,9 @@ private:
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
+#ifdef STRATA_WITH_LOOP
+        if (cyclic()) k.push_back(cyc_visit_);   // a cyclic split: one graph per visit (its layers and passes differ)
+#endif
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
@@ -768,6 +771,7 @@ private:
     int64_t window_step_layer(int64_t k) const;   ///< the layer of step k (linear fallback when k is out of range)
     mutable std::vector<int64_t> step_layers_;
     mutable bool step_layers_ready_ = false;
+    mutable int step_layers_visit_ = -1;   ///< the cyclic visit the cached plan belongs to (a split's visits differ)
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
