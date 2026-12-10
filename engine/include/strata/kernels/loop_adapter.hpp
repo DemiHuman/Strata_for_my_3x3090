@@ -92,7 +92,10 @@ struct LoopAdapter {
     std::string mode = "gated_workspace";
     std::string ckpt_path;
     // strata_dual_coda_loop_v1 (the owner's Qwen4-35B-A3B-Loop.safetensors), trainer 03_train_dual_coda_loop.py:
-    bool dual_coda = false;        ///< true: mixer = anchor + sigmoid(gate) * up(silu(down(rms(exit - x)))), entry = the anchor,
+    bool dual_coda = false;
+    /// v2.2/v3 (`gated_workspace`) contract: the cross-pass deltas are rescaled to the reference's per-stream RMS
+    /// (`_rms_match_per_stream` in the trainer).  Without it the loop message is the wrong magnitude by construction.
+    bool delta_rms_match = false;        ///< true: mixer = anchor + sigmoid(gate) * up(silu(down(rms(exit - x)))), entry = the anchor,
                                    ///< LoRAs on the block outputs (scale 0.25), coda LoRA delta * (after </think> ? cd_omega[l] : 1)
     std::string coda_sel = "universal";  ///< "universal" | "compact" (coda_lora.<sel>.*)
     std::vector<float> coda_cd;    ///< meta.cd_omega, one per coda layer (host copy)

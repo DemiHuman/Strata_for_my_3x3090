@@ -261,6 +261,8 @@ struct LoopAdapterStore {
     float* d_ws_ns = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_na = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_rms = nullptr;       // [kChunkTok, hc]
+    float* d_rms1 = nullptr;         // [kChunkTok, hc]  per-stream RMS of the reference (delta_rms_match)
+    float* d_rms2 = nullptr;         // [kChunkTok, hc]  and of the delta itself
     float* d_zero = nullptr;         // [hc_dim] zeros (the dual-coda mixer has no delta_kappa term)
 
     void* alloc_dev(size_t bytes, std::string& err) {
@@ -310,6 +312,8 @@ struct LoopAdapterStore {
         d_ws_ns = nullptr;
         d_ws_na = nullptr;
         d_ws_rms = nullptr;
+        d_rms1 = nullptr;
+        d_rms2 = nullptr;
         d_zero = nullptr;
         ready = false;
         device = -1;
@@ -519,10 +523,40 @@ __global__ void f16_to_f32_rows_kernel(const uint16_t* __restrict__ src, int src
 }
 
 // WorkspaceEntry elementwise combine after cuBLAS computed delta [nt, hc_dim]
+// Per-(token, stream) RMS of a [nt, hc*n_embd] row-major buffer (stream-major inside a row).
+__global__ void stream_rms_kernel(const float* __restrict__ x, float* __restrict__ rms_out, int n_embd, int hc,
+                                  float eps) {
+    const int s = blockIdx.x;
+    const int t = blockIdx.y;
+    const float* p = x + ((size_t) t * (size_t) hc + (size_t) s) * (size_t) n_embd;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) acc += p[i] * p[i];
+    __shared__ float sh[256];
+    sh[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+        if (threadIdx.x < (unsigned) off) sh[threadIdx.x] += sh[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) rms_out[(size_t) t * (size_t) hc + (size_t) s] = sqrtf(sh[0] / (float) n_embd + eps);
+}
+
+// delta[t, :] = tmp[t, :] @ b^T for b [hc_dim, rank] row-major (the piece the fused small-window kernels inline).
+__global__ void proj_b_kernel(const float* __restrict__ tmp, const float* __restrict__ b, float* __restrict__ delta,
+                              int rank, int hc_dim, int nt) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (j >= hc_dim || t >= nt) return;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) acc += tmp[(size_t) t * (size_t) rank + (size_t) r] * b[(size_t) j * (size_t) rank + (size_t) r];
+    delta[(size_t) t * (size_t) hc_dim + (size_t) j] = acc;
+}
+
 __global__ void workspace_combine_delta_kernel(const float* __restrict__ anchor, const float* __restrict__ ns,
                                                const float* __restrict__ rms_a, const float* __restrict__ delta,
                                                const float* __restrict__ gs_eff, const float* __restrict__ gm_eff,
-                                               float* __restrict__ R_out, int n_embd, int hc, int hc_dim) {
+                                               float* __restrict__ R_out, int n_embd, int hc, int hc_dim,
+                                               const float* __restrict__ rms_delta, int rms_on) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (j >= hc_dim) return;
@@ -530,19 +564,29 @@ __global__ void workspace_combine_delta_kernel(const float* __restrict__ anchor,
     const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
     const float a = anchor[idx];
     const float s_hat = ns[idx] * rms_a[(size_t) t * (size_t) hc + (size_t) c];
-    R_out[idx] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * delta[idx];
+    // trainer (delta_rms_match): delta is rescaled to the reference's per-stream RMS
+    const float d = rms_on ? delta[idx] * (rms_a[(size_t) t * (size_t) hc + (size_t) c] /
+                                           rms_delta[(size_t) t * (size_t) hc + (size_t) c])
+                           : delta[idx];
+    R_out[idx] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * d;
 }
 
 // CrossPassMixer elementwise combine after cuBLAS computed delta [nt, hc_dim]
 __global__ void mixer_combine_delta_kernel(const float* __restrict__ x, const float* __restrict__ delta,
                                            const float* __restrict__ g_eff, const float* __restrict__ dk_eff,
-                                           float* __restrict__ R_out, int hc_dim) {
+                                           float* __restrict__ R_out, int hc_dim, int n_embd, int hc,
+                                           const float* __restrict__ rms_x, const float* __restrict__ rms_delta,
+                                           int rms_on) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (j >= hc_dim) return;
+    const int c = j / n_embd;
     const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
     const float xv = x[idx];
-    R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta[idx];
+    const float d = rms_on ? delta[idx] * (rms_x[(size_t) t * (size_t) hc + (size_t) c] /
+                                           rms_delta[(size_t) t * (size_t) hc + (size_t) c])
+                           : delta[idx];
+    R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * d;
 }
 
 // GDN alpha/beta epilogue: gate = softplus(alpha + dt) * ssm_a; beta = sigmoid(beta)
@@ -783,7 +827,10 @@ bool finish_store(LoopAdapterStore& st, LoopAdapter& cfg, int total_hooks, int m
     st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
     st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
     st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
-    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
+    st.d_rms1 = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
+    st.d_rms2 = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
+    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms ||
+        !st.d_rms1 || !st.d_rms2) {
         st.reset();
         return false;
     }
@@ -1184,6 +1231,7 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
                 get_flt("lora_alpha", cfg.lora_alpha);
                 get_bool("per_pass_conditioning", per_pass_cond);
                 get_str("mode", cfg.mode);
+                get_bool("delta_rms_match", cfg.delta_rms_match);
             }
         }
     }
@@ -1517,21 +1565,39 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
             s_ptr, st.we.norm_s_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             a_ptr, st.we.norm_a_w, st.d_ws_na, st.d_ws_rms, n_embd, hc, kRmsEps);
+        const bool rms_m = la.delta_rms_match;
+        // tmp = entry_a @ [ns; na]
         if (use_blas) {
             // entry_a is [rank, 2*hc_dim] row-major; split into A_left and A_right with lda = 2*hc_dim
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a, 2 * hc_dim,
                         st.d_ws_ns, hc_dim, &zero, st.d_lora_tmp, rank);
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a + hc_dim, 2 * hc_dim,
                         st.d_ws_na, hc_dim, &one, st.d_lora_tmp, rank);
+        } else {
+            workspace_proj_a_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
+                st.d_ws_ns, st.d_ws_na, st.we.entry_a, st.d_lora_tmp, hc_dim, rank);
+        }
+        if (rms_m) {
+            // delta = tmp @ entry_b^T, rescaled to the anchor's per-stream RMS (d_ws_rms holds it)
+            if (use_blas) {
+                cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b, rank,
+                            st.d_lora_tmp, rank, &zero, st.d_ws_na, hc_dim);
+            } else {
+                proj_b_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    st.d_lora_tmp, st.we.entry_b, st.d_ws_na, rank, (int) hc_dim, nt);
+            }
+            stream_rms_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(st.d_ws_na, st.d_rms2, n_embd, hc, kRmsEps);
+            workspace_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
+                st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, st.d_rms2, 1);
+        } else if (use_blas) {
             // Reuse st.d_ws_na as delta [nt, hc_dim] = tmp @ entry_b^T
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b, rank, st.d_lora_tmp,
                         rank, &zero, st.d_ws_na, hc_dim);
             workspace_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
-                st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim);
+                st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, nullptr, 0);
         } else {
-            workspace_proj_a_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
-                st.d_ws_ns, st.d_ws_na, st.we.entry_a, st.d_lora_tmp, hc_dim, rank);
             workspace_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b, st.we.gs_eff[(size_t) pass_idx],
                 st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
@@ -1570,7 +1636,8 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
                 cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp,
                             rank, &zero, st.d_ws_na, hc_dim);
                 mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                    x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
+                    x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim, n_embd, hc,
+                    nullptr, nullptr, 0);
             } else {
                 lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                     st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
@@ -1591,16 +1658,37 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
 
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             mp_ptr, mx.norm_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
+        const bool rms_m = la.delta_rms_match;
+        // u @ mix_a^T -> tmp   (the fused small-window kernel inlines this; the rms path needs it materialised)
         if (use_blas) {
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim, st.d_ws_ns,
                         hc_dim, &zero, st.d_lora_tmp, rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp, rank,
-                        &zero, st.d_ws_na, hc_dim);
-            mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
+            silu_inplace_kernel<<<(unsigned) ((nt * rank + 255) / 256), 256, 0, cs>>>(st.d_lora_tmp, nt * rank);
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                 st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
+            silu_inplace_kernel<<<(unsigned) ((nt * rank + 255) / 256), 256, 0, cs>>>(st.d_lora_tmp, nt * rank);
+        }
+        if (rms_m) {
+            if (use_blas) {
+                cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp,
+                            rank, &zero, st.d_ws_na, hc_dim);
+            } else {
+                proj_b_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    st.d_lora_tmp, mx.mix_b, st.d_ws_na, rank, (int) hc_dim, nt);
+            }
+            stream_rms_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(x_ptr, st.d_rms1, n_embd, hc, kRmsEps);
+            stream_rms_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(st.d_ws_na, st.d_rms2, n_embd, hc, kRmsEps);
+            mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim, n_embd, hc,
+                st.d_rms1, st.d_rms2, 1);
+        } else if (use_blas) {
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp, rank,
+                        &zero, st.d_ws_na, hc_dim);
+            mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim, n_embd, hc,
+                nullptr, nullptr, 0);
+        } else {
             mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
                 hc_dim, rank);
