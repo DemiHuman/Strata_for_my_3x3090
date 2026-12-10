@@ -969,14 +969,22 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 
     // 2. CrossPassMixers [core_len]
     st.mixers.resize((size_t) core_len);
+    cfg.mixer_present.assign((size_t) core_len, 0);
     for (int i = 0; i < core_len; ++i) {
         const std::string pfx = "core_steps." + std::to_string(i) + ".mixer.";
-        const HostTensor* nw = req(pfx + "norm.weight");
-        const HostTensor* ma = req(pfx + "mix_a");
-        const HostTensor* mb = req(pfx + "mix_b");
-        const HostTensor* gm = req(pfx + "gamma");
-        const HostTensor* dk = req(pfx + "delta_kappa");
-        if (!nw || !ma || !mb || !gm || !dk) { st.reset(); return false; }
+        auto fnd = [&](const std::string& n) -> const HostTensor* {
+            auto it = tensors.find(n);
+            return it == tensors.end() ? nullptr : &it->second;
+        };
+        const HostTensor* nw = fnd(pfx + "norm.weight");
+        const HostTensor* ma = fnd(pfx + "mix_a");
+        const HostTensor* mb = fnd(pfx + "mix_b");
+        const HostTensor* gm = fnd(pfx + "gamma");
+        const HostTensor* dk = fnd(pfx + "delta_kappa");
+        const int have = (nw ? 1 : 0) + (ma ? 1 : 0) + (mb ? 1 : 0) + (gm ? 1 : 0) + (dk ? 1 : 0);
+        if (have == 0) continue;   // v3-style checkpoints carry only a few mixers; the rest are identity
+        if (have != 5) { err = "loop_adapter: incomplete mixer at core step " + std::to_string(i); st.reset(); return false; }
+        cfg.mixer_present[(size_t) i] = 1;
         if ((int64_t) nw->data.size() != cfg.hc_dim || ma->shape.size() != 2 || ma->shape[1] != cfg.hc_dim ||
             mb->shape.size() != 2 || mb->shape[0] != cfg.hc_dim || mb->shape[1] != ma->shape[0]) {
             err = "loop_adapter: mixer shape mismatch at core step " + std::to_string(i);
@@ -1142,20 +1150,31 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
             std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
             JsonVal jroot;
             if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
+                // the owner's v1 json keeps the keys at the top; the v3 checkpoint nests them under "loop_config"
+                const JsonVal* src = &jroot;
+                {
+                    auto lc = jroot.obj.find("loop_config");
+                    if (lc != jroot.obj.end() && lc->second.type == JsonVal::kObj) src = &lc->second;
+                }
+                auto find_key = [&](const char* k) {
+                    auto it = src->obj.find(k);
+                    if (it == src->obj.end()) it = jroot.obj.find(k);
+                    return it;
+                };
                 auto get_int = [&](const char* k, int& dst) {
-                    auto it = jroot.obj.find(k);
+                    auto it = find_key(k);
                     if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
                 };
                 auto get_flt = [&](const char* k, float& dst) {
-                    auto it = jroot.obj.find(k);
+                    auto it = find_key(k);
                     if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
                 };
                 auto get_bool = [&](const char* k, bool& dst) {
-                    auto it = jroot.obj.find(k);
+                    auto it = find_key(k);
                     if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
                 };
                 auto get_str = [&](const char* k, std::string& dst) {
-                    auto it = jroot.obj.find(k);
+                    auto it = find_key(k);
                     if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
                 };
                 get_int("core_start", cfg.core_start);
@@ -1332,7 +1351,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
                 if ((l % I) == (I - 1)) s.qsa_slot = next_extra_qsa++;
                 else s.gdn_slot = next_extra_gdn++;
                 s.run_workspace_entry = (i == 0);
-                s.run_cross_pass_mixer = true;
+                s.run_cross_pass_mixer = la.has_mixer(i);
                 s.save_mprev_after = (i == la.core_len() - 1);
                 out.push_back(s);
             }

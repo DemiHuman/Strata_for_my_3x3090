@@ -82,6 +82,13 @@ struct LoopAdapter {
     int entry_rank = 128;
     int mixer_rank = 128;
     int total_lora_hooks = 0;
+    /// Per core step: 1 when the checkpoint carries a CrossPassMixer there (v3 has the 4 at L15/19/23/27),
+    /// empty = every step has one (v1).  A step without one runs no mixer at all (identity).
+    std::vector<char> mixer_present;
+    bool has_mixer(int step) const {
+        if (mixer_present.empty()) return true;
+        return step >= 0 && step < (int) mixer_present.size() && mixer_present[(size_t) step] != 0;
+    }
     std::string mode = "gated_workspace";
     std::string ckpt_path;
     // strata_dual_coda_loop_v1 (the owner's Qwen4-35B-A3B-Loop.safetensors), trainer 03_train_dual_coda_loop.py:
