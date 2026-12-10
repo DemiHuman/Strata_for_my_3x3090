@@ -8414,6 +8414,20 @@ def make_handler(svc: Service):
                 except EngineStuck as e:                     # is a 503 with the reason, as on the request routes,
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
                 return
+            if path == "/v1/preset":               # named sampling preset: the session default
+                try:
+                    b = json.loads(self._body() or b"{}")
+                except Exception:
+                    b = {}
+                from sampling_presets import names as _pn, set_default as _sd, get_default as _gd
+                want = str(b.get("name") or b.get("preset") or "").strip().lower()
+                if want and want not in _pn():
+                    self._json(400, {"error": {"message": f"unknown preset: {want}", "presets": _pn()}})
+                    return
+                if want:
+                    _sd(want)
+                self._json(200, {"preset": _gd(), "presets": _pn()})
+                return
             reserved = False
             try:
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):

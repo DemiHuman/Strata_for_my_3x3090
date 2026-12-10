@@ -16,6 +16,20 @@ PRESETS: dict[str, dict] = {
     "creative": {"temperature": 1.15, "top_p": 1.0, "top_k": 60, "min_p": 0.0, "presence_penalty": 0.4, "repetition_penalty": 1.05},
 }
 
+_DEFAULT_PRESET = {"name": "default"}
+
+
+def get_default() -> str:
+    return _DEFAULT_PRESET["name"]
+
+
+def set_default(name: str) -> str:
+    name = str(name or "").strip().lower()
+    if name in PRESETS:
+        _DEFAULT_PRESET["name"] = name
+    return _DEFAULT_PRESET["name"]
+
+
 FIELDS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
           "repetition_penalty", "penalty_last_n")
 
@@ -29,6 +43,8 @@ def apply_preset(req: dict, header: str | None = None) -> dict:
     if not isinstance(req, dict):
         return req
     name = req.pop("sampling_preset", None) or req.pop("samplingPreset", None) or header
+    if not name and _DEFAULT_PRESET["name"] != "default":
+        name = _DEFAULT_PRESET["name"]
     if not name:
         return req
     name = str(name).strip().lower()
