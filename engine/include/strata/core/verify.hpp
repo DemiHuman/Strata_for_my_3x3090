@@ -276,6 +276,7 @@ public:
         cyc_hops_ = hops;
         cyc_graphs_.assign(cyc_visits_.size(), CycGraphs{});
         cyc_loaded_ = 0;
+        step_layers_ready_ = false;   // a cyclic split's steps are the visits', not the linear range's
     }
     bool cyclic() const { return cyc_hops_ != nullptr; }
 
@@ -756,6 +757,17 @@ private:
     bool capture_commit(std::string& err);
     bool capture_commit_tree(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
+    // LOOP + BATCH: the STEPS a window runs, as the physical layer of each.  Without the loop adapter (or on a
+    // bypassed request, or on a cyclic split) the steps are [lb_, le_), one per layer.  With it, a step is one pass
+    // of build_loop_schedule: layers before core_end on pass 0, then T-1 extra passes over the core, then the coda.
+    // EVERY SLOT OF A BATCH WINDOW WALKS THE SAME PASS AT THE SAME TIME - a window is one step for all its rows -
+    // so one step index serves every row, and the doorbell of step k is the doorbell of plan[k].  Cached: the plan
+    // does not change while a window runs (select_loop_bypass drops the cache).
+    const std::vector<int64_t>& window_step_layers() const;
+    int64_t window_steps() const { return (int64_t) window_step_layers().size(); }
+    int64_t window_step_layer(int64_t k) const;   ///< the layer of step k (linear fallback when k is out of range)
+    mutable std::vector<int64_t> step_layers_;
+    mutable bool step_layers_ready_ = false;
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;

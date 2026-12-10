@@ -1127,6 +1127,17 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     return true;
 }
 
+namespace {
+// LOOP + BATCH: how many extra QSA state rows the adapter's passes add to the model's own (0 without the adapter).
+#ifdef STRATA_WITH_LOOP
+int64_t loop_extra_qsa_rows(const ModelGeometry& g) {
+    return strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
+}
+#else
+int64_t loop_extra_qsa_rows(const ModelGeometry&) { return 0; }
+#endif
+}  // namespace
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -1137,6 +1148,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     release_gpu_fn().store(&release_live_verifiers);
     release_gpu_within_fn().store(&release_live_verifiers_within);
+    step_layers_ready_ = false;   // init may follow a previous request's bypass switch
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
     strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
@@ -1736,7 +1748,46 @@ std::vector<strata::kernels::LoopStep> Verifier::cyc_owner_steps() const {
     for (const auto& v : cyc_visits_) all.insert(all.end(), v.steps.begin(), v.steps.end());
     return all;
 }
+#endif
 
+// ================================ LOOP + BATCH: the window's STEPS ================================
+//
+// What the host loop serves and what `window_steps()` counts is not "the layers of this stage" once the loop
+// adapter is loaded: a Looped model runs layers [0, core_end) on pass 0, then T-1 more passes over the core,
+// then the coda.  The single-token window already walks `build_loop_schedule` step by step (record_window's
+// `pre` reads `loop_plan[sidx]`), and a batch window is the SAME recording over S rows - so it runs the same
+// steps, and every row is at the same pass at the same time (a window is one token per slot).
+//
+// Every doorbell is raised by one step, so the host side that serves them must count steps and not layers:
+// with T = 2 the window rings 64 times where the linear count says 48, and the last 16 rings were never
+// served - the graph then sat on its flag until the 20 s timeout.  That was the "batch + Loop never finishes".
+const std::vector<int64_t>& Verifier::window_step_layers() const {
+    if (!step_layers_ready_) {
+        step_layers_ready_ = true;
+        step_layers_.clear();
+#ifdef STRATA_WITH_LOOP
+        if (g_ != nullptr && strata::kernels::loop_adapter().loaded() && !bypass_loaded_ && !cyclic()) {
+            const auto plan = strata::kernels::build_loop_schedule(g_->n_layers, g_->qsa_interval, lb_, le_, false);
+            step_layers_.reserve(plan.size());
+            for (const auto& stp : plan) step_layers_.push_back(stp.layer);
+            return step_layers_;
+        }
+#endif
+        if (le_ > lb_) {
+            step_layers_.reserve((size_t) (le_ - lb_));
+            for (int64_t l = lb_; l < le_; ++l) step_layers_.push_back(l);
+        }
+    }
+    return step_layers_;
+}
+
+int64_t Verifier::window_step_layer(int64_t k) const {
+    const std::vector<int64_t>& v = window_step_layers();
+    if (k >= 0 && k < (int64_t) v.size()) return v[(size_t) k];
+    return lb_ + k;
+}
+
+#ifdef STRATA_WITH_LOOP
 void Verifier::select_loop_bypass(bool bypass) {
     if (bypass == bypass_loaded_) return;
     if (!cyclic()) {
@@ -1782,6 +1833,7 @@ void Verifier::select_loop_bypass(bool bypass) {
     }
     std::swap(commit_exec_, bypass_commit_exec_);
     bypass_loaded_ = bypass;
+    step_layers_ready_ = false;   // the step plan follows the graph bank that is loaded now
 }
 
 bool Verifier::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) {
@@ -1993,7 +2045,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         cudaEventRecord(df_join_[i], df_side_[i]);
         cudaStreamWaitEvent(cs, df_join_[i], 0);
     };
-    const int64_t nQall = g.n_qsa_layers();
+    // the QSA state rows a batch window's snapshots are indexed by: the model's own, plus the loop adapter's extras
+    const int64_t nQall = g.n_qsa_layers() + loop_extra_qsa_rows(g);
     // a batch window: row t is slot t, whose state lives in its own session
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
@@ -6159,16 +6212,22 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     if (strata::kernels::loop_adapter().loaded() && !bypass_loaded_) {
-        // наш патч (loop-batch, шаг 1): батч-путь ещё не умеет Loop — падаем сразу,
-        // а не висим на окне, которое никогда не завершится
-        err = "verify: batch windows with the loop adapter are not implemented yet";
-        return false;
+        // LOOP + BATCH (phase 1): a window runs build_loop_schedule's steps for every row at once - one pass per
+        // step, all slots on the same pass - so the host has to serve `window_steps()` doorbells instead of one
+        // per layer, and every slot's session has to carry the adapter's extra state slots (session_init does
+        // that when the adapter is loaded; the carve check below proves it).
+        std::fprintf(stderr, "strata verify: batch windows with the loop adapter: %lld steps per window over %lld "
+                             "slots (T=%d passes, core layers [%d, %d))\n",
+                     (long long) window_steps(), (long long) slots.size(),
+                     strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().core_start,
+                     strata::kernels::loop_adapter().core_end);
     }
 #endif
     for (SessionState* x : slots) {
         if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
-            x->max_cells != ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
-            err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
+            x->max_cells != ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0 ||
+            x->gdn_alloc != ss_->gdn_alloc || x->qsa_alloc != ss_->qsa_alloc) {
+            err = "verify: a slot's session is not carved like the stage's own (layer range, context, state slots)";
             return false;
         }
     }
@@ -6204,7 +6263,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 #endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
-    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
+    // LOOP + BATCH: the indexer-tail snapshot rows are indexed by the step's QSA ordinal, which reaches into the
+    // adapter's (T-1) extra slots past the model's own layers - size them the way init() sizes the scratch.
+    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim,
+                  nQ = g_->n_qsa_layers() + loop_extra_qsa_rows(*g_);
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
@@ -6295,7 +6357,37 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
-        for (int64_t l = lb_; l < le_ && ok; ++l) {
+        // LOOP + BATCH: the window ran the loop plan's steps, so what it saved belongs to THOSE steps - layer L on
+        // pass p has its own state slot, and the scratch (qkv_L_, h_L_, ..., idx_raw_L_) of the linear walk holds
+        // the last pass's rows.  Commit one STEP at a time with the step's own ordinals.  Without the adapter the
+        // step list is the linear walk itself, so both paths share this body.
+        std::vector<int64_t> step_layer, step_gdn, step_qsa;
+        {
+            int64_t gi0 = 0, qi0 = 0;
+            for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qi0 : gi0) += 1;
+#ifdef STRATA_WITH_LOOP
+            const auto& la = strata::kernels::loop_adapter();
+            if (la.loaded() && !bypass_loaded_) {
+                for (const auto& stp : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, false)) {
+                    step_layer.push_back(stp.layer);
+                    step_gdn.push_back(stp.gdn_slot);
+                    step_qsa.push_back(stp.qsa_slot);
+                }
+            } else
+#endif
+            {
+                for (int64_t l = lb_; l < le_; ++l) {
+                    const bool qsa = is_qsa_layer(g, l);
+                    step_layer.push_back(l);
+                    step_gdn.push_back(qsa ? -1 : gi0++);
+                    step_qsa.push_back(qsa ? qi0++ : -1);
+                }
+            }
+        }
+        for (size_t k = 0; k < step_layer.size() && ok; ++k) {
+            const int64_t l = step_layer[k];
+            gdn_index = step_gdn[k];
+            qsa_index = step_qsa[k];
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
@@ -6344,7 +6436,6 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                          gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV,
                                          z_, (const float*) wnm->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV, true,
                                          cs_, true);
-                ++gdn_index;
             } else {
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
@@ -6361,7 +6452,6 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                                   0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                   rope_scaling(), cs_);
                 }
-                ++qsa_index;
             }
         }
         if (ok && ss_->ple.ready() && ple_stage())
@@ -6580,7 +6670,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     b_k_ = 0;
-    b_steps_ = le_ - lb_;
+    b_steps_ = window_steps();   // LOOP + BATCH: one doorbell per STEP, not per layer
     ring_now();
     b_running_.store(true, std::memory_order_release);   // last: an external server reads the rest after it
     return true;
@@ -7020,7 +7110,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = le_ - lb_;
+    // LOOP + BATCH: the graph raises one doorbell per STEP (48 layers, or 64 when a T=2 loop expands the core);
+    // the host must serve exactly those steps, in their order, with each step's own physical layer.
+    const std::vector<int64_t>& step_layers = window_step_layers();
+    const int64_t steps = (int64_t) step_layers.size();
     // #646: a stage whose every expert is resident plans on the device and raises no host doorbells, so the
     // per-layer spin below has nothing to wait for: without the PLE flag the graph finishes with the ring silent
     // ("verify batch: layer K never rang (graph finished)" - K is that stage's first layer), and with it the graph
@@ -7068,7 +7161,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         return true;
     }
     for (int64_t k = 0; k < steps; ++k) {
-        const int64_t l = lb_ + k;
+        const int64_t l = step_layers[(size_t) k];
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
         auto last_flush = a;
@@ -7382,7 +7475,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
             sx.ple_prev[1] = tokens[t];
         }
     b_k_ = 0;
-    b_steps_ = le_ - lb_;
+    b_steps_ = window_steps();   // LOOP + BATCH: one doorbell per STEP, not per layer
     ring_now();
     b_running_.store(true, std::memory_order_release);   // last: an external server reads the rest after it
     return true;
@@ -7412,7 +7505,9 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         cur_layer_ = want - 1;
         set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        // LOOP + BATCH: step k's physical layer - a repeated core pass asks the pool for the same layer again, which
+        // is exactly right (the weights are the layer's; only the LoRA/mixers above the pool differ per pass)
+        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, window_step_layer(k));
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7474,13 +7569,13 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (now - last_ring() > std::chrono::milliseconds(2)) {
             const cudaError_t q = cudaStreamQuery(cs_);
             if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < (uint32_t) (b_k_ + 1)) {
-                err = "verify batch: layer " + std::to_string(lb_ + b_k_) + " never rang (" +
+                err = "verify batch: layer " + std::to_string(window_step_layer(b_k_)) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                 b_running_ = false;
                 return -1;
             }
             if (now - last_ring() > std::chrono::seconds(20)) {
-                err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) +
+                err = "verify batch: timed out at layer " + std::to_string(window_step_layer(b_k_)) +
                       released_note(release_gpu_waits(5000));
                 b_running_ = false;
                 return -1;
@@ -7702,7 +7797,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     fl_T_ = T;
     fl_k_ = 0;
-    fl_total_ = (le_ - lb_) * G;
+    // LOOP + BATCH: the rings are per STEP (a T=2 loop makes 64 of them where the linear count says 48),
+    // and each group rings the same step's doorbell
+    fl_total_ = window_steps() * G;
     fl_prof_ = prof_on_ && G == 1 && prof_pin_ != nullptr;
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7792,7 +7889,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     while (fl_k_ < fl_total_) {
-        const int64_t l = lb_ + fl_k_ / G;
+        const int64_t l = window_step_layer(fl_k_ / G);
         const uint32_t want = (uint32_t) (fl_k_ + 1);
         if (*(volatile uint32_t*) h_seq_ < want) {
             const double now = now_ms();
