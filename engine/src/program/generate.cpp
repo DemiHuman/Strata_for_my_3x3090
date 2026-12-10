@@ -14483,6 +14483,38 @@ int main(int argc, char** argv) {
             std::vector<int64_t> stage_begin{0};
             stage_begin.insert(stage_begin.end(), split_at.begin(), split_at.end());
             const bool cyc_split = strata::kernels::loop_split_cyclic(stage_begin);
+            // LOOP + BATCH: the pipelined group scheduler walks STAGES, not the itinerary's visits, so on a cyclic
+            // split the groups run as one (the sequential path, which does walk the visits).  Say so at startup
+            // instead of failing at the first batch window.
+            if (cyc_split && o.batch > 0 && o.batch_groups > 1) {
+                std::fprintf(stderr, "strata serve: --batch-groups %d -> 1 on a cyclic layer split: the pipelined group "
+                                     "scheduler does not walk the visits yet; the %d slots run as one group\n",
+                             o.batch_groups, o.batch);
+                o.batch_groups = 1;
+            }
+            // the cyclic split's batch windows carry one row per slot (the window keeps its own rows): the MTP drafts
+            // add rows per slot, and the deferred commit that replays them is a stage pipeline - both are off here
+            if (cyc_split) {
+                // the visit windows must keep their own rows: the deferred commit is a stage pipeline, and a cyclic
+                // split has none.  STRATA_PIPED_MTP (or an explicit STRATA_BATCH_SELF_COMMIT=0) turns the default
+                // off earlier; the cyclic split needs it back.
+                const char* sc = std::getenv("STRATA_BATCH_SELF_COMMIT");
+                if (sc == nullptr || sc[0] == '\0' || sc[0] == '0') {
+#if defined(_WIN32)
+                    _putenv_s("STRATA_BATCH_SELF_COMMIT", "1");
+#else
+                    setenv("STRATA_BATCH_SELF_COMMIT", "1", 1);
+#endif
+                    std::fprintf(stderr, "strata serve: STRATA_BATCH_SELF_COMMIT=1 on a cyclic layer split: its visit windows "
+                                         "keep their own rows\n");
+                }
+            }
+            if (cyc_split && batch_mtp) {
+                std::fprintf(stderr, "strata serve: --batch-mtp is off on a cyclic layer split: its windows carry draft rows, "
+                                     "and the split's visits run one row per slot\n");
+                batch_mtp = false;
+                piped_mtp = false;
+            }
             if (cyc_split && split_same) {
                 std::fprintf(stderr, "strata serve: --loop-adapter: a cut inside the recurrent core needs each stage on its own GPU (not --split-device 0)\n");
                 return 1;
