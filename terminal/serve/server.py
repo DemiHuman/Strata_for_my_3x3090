@@ -8433,6 +8433,11 @@ def make_handler(svc: Service):
                         self._json(429, body, retry_after=1)
                         return
                 req = json.loads(self._body() or b"{}")
+                try:
+                    from sampling_presets import apply_preset as _ap
+                    req = _ap(req, self.headers.get("X-Strata-Preset"))
+                except Exception:
+                    pass
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored

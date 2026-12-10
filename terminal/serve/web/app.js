@@ -1481,6 +1481,7 @@ async function generateReply(opts = {}) {
   } else if (!samplingUntouched(settings)) {
     Object.assign(body, {temperature: +settings.temperature, top_p: +settings.top_p, top_k: +settings.top_k});
   }
+  if (settings.preset && settings.preset !== "default") body.sampling_preset = settings.preset;
   if (settings.seed) body.seed = +settings.seed;
   if (settings.max) body.max_tokens = +settings.max;
   if (finishing) {                                     // low and fixed: the answer is read off what was worked out (#5508)
@@ -1784,6 +1785,20 @@ function projectionLoaded() {
   const c = lastMetrics && lastMetrics.engine ? lastMetrics.engine.cvec : 0;
   return !!c && c !== "0";
 }
+const SAMPLING_PRESETS = {
+  default:  null,                                                   // the model family's own defaults
+  code:     {temperature: 0.3,  top_p: 0.90, top_k: 20},
+  prose:    {temperature: 0.9,  top_p: 0.95, top_k: 40},
+  precise:  {temperature: 0.2,  top_p: 0.80, top_k: 10},
+  creative: {temperature: 1.15, top_p: 1.0, top_k: 60},
+  greedy:   {temperature: 0,    top_p: 1.00, top_k: 1},
+};
+function applyPreset(name) {
+  const p = SAMPLING_PRESETS[name];
+  if (!p) return;
+  $("s-temp").value = p.temperature; $("s-topp").value = p.top_p; $("s-topk").value = p.top_k;
+  outputs();
+}
 function outputs() {
   const t = +$("s-temp").value;
   $("o-temp").textContent = t === 0 ? tr("drawer.greedy", "0 · greedy") : t.toFixed(2);
@@ -1802,6 +1817,7 @@ function outputs() {
 for (const b of $("s-thinking").children) b.onclick = () => { for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
 for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
 for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
+for (const b of $("s-preset").children) b.onclick = () => { for (const x of $("s-preset").children) x.setAttribute("aria-checked", String(x === b)); applyPreset(b.dataset.v); };
 for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit"]) {
   $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
 }
@@ -1811,7 +1827,7 @@ $("s-apply").onclick = async () => {
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
   settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
-              top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
+              top_k: +$("s-topk").value, preset: segValue("s-preset") || "default", max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               whileBusy: segValue("s-busy") || "wait"};
