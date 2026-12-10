@@ -657,6 +657,9 @@ def loop_drops_mtp(build, backend=None, loop=None, *, env: dict | None = None, c
     """Does the Loop stand in for the draft layer?  Yes on the GGUF build (CUDA, Metal: Q4-LOOP has not run the MTP drafter together with --loop-adapter on the `strata` engine), on a .strata tier
     running on main `strata` (CUDA / HIP / SYCL), and on a .strata tier on the standalone strata-q4-lite (the engine turns it off with the Loop); NOT on a .strata tier on a Mac (measured: MTP works there with the Loop).
     The start has no `--mtp` and, where it needs one (the GGUF pack), the plain `--spec 2`.  `loop` is the Loop file's path or None (Loop off: nothing changes)."""
+    import os as _os
+    if str(_os.environ.get("STRATA_LOOP_KEEP_MTP") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return False                      # наш патч: разрешить MTP вместе с Loop
     return bool(loop) and loop_ready(build, backend, env=env, components=components) and (is_gguf_build(build) or uses_standalone_host(build, backend, env=env, components=components) or uses_main_converter(build, backend, env=env, components=components))
 
 
